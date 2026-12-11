@@ -1,6 +1,6 @@
 """One-shot, read-only Tiger OpenAPI checks; no trading client."""
 import argparse
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -77,14 +77,24 @@ def records(frame, symbol, names):
         raise ValueError("unexpected response columns")
     return frame.loc[frame["symbol"].astype(str).str.zfill(5) == symbol, list(names)].to_dict("records")
 
-def run(client, market_hk, symbols, tick_limit, bar_label, bar_right):
-    now = datetime.now(HK)
-    start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    expected = expected_minutes(now)
-    output = {"market": "HK", "cutoff_hkt": now.isoformat(), "bar_label_input": bar_label,
+def build_client(factory, config):
+    return factory(config, is_grab_permission=False)
+
+def dated_bar_parameters(day, adjustment):
+    return {"period": "1min", "date": day.strftime("%Y%m%d"), "right": adjustment}
+
+def is_nonempty_history(result):
+    return result.get("data", {}).get("rows", 0) > 0
+
+def run(client, symbols, session, bar_label, bar_right):
+    session_end = datetime(session.year, session.month, session.day, 16, tzinfo=HK)
+    expected = expected_minutes(session_end)
+    output = {"market": "HK", "session_date": session.isoformat(),
+              "mode": "historical_only_no_device_claim",
+              "bar_label_input": bar_label,
               "session_assumption": "full regular weekday; holidays/half-days not inferred",
-              "permission_probe": timed(lambda: client.get_quote_permission(),
-                                        lambda value, _: {"response_present": bool(len(value))}),
+              "historical_quota_probe": timed(lambda: client.get_kline_quota(with_details=False),
+                                              lambda value, _: {"response_present": value is not None}),
               "symbols": {}}
     for sym in symbols:
         def bars_summary(frame, _):
@@ -93,44 +103,41 @@ def run(client, market_hk, symbols, tick_limit, bar_label, bar_right):
                 rows = [{"time": int(row["time"]) - MINUTE} for row in rows]
             return audit_bars(rows, expected)
 
-        result = {
-            "bars": timed(lambda: client.get_bars([sym], period="1min", begin_time=ms(start),
-                                                  end_time=ms(now), right=bar_right, limit=400), bars_summary),
-            "ticks": timed(lambda: client.get_trade_ticks([sym], begin_index=-1, end_index=-1, limit=tick_limit),
-                           lambda frame, received: audit_ticks(
-                               records(frame, sym, ("time", "index")), ms(received), now.date())),
-            "book": timed(lambda: client.get_depth_quote([sym], market_hk),
-                          lambda book, _: audit_depth(book)),
-        }
-        output["symbols"][sym] = result
+        bars = timed(lambda: client.get_bars([sym], **dated_bar_parameters(session, bar_right)), bars_summary)
+        output["symbols"][sym] = {"bars": bars, "nonempty_result": is_nonempty_history(bars)}
     return output
+
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--config-dir", default=os.environ.get("TIGER_CONFIG_DIR", "~/.tigeropen"))
     p.add_argument("--symbols", nargs="+", default=SYMBOLS)
-    p.add_argument("--tick-limit", type=int, choices=range(1, 201), default=200, metavar="1..200")
+    p.add_argument("--date", type=date.fromisoformat, required=True, metavar="YYYY-MM-DD",
+                   help="completed Hong Kong trading day")
     p.add_argument("--bar-label", choices=["start", "end"], default="start")
     args = p.parse_args()
     if any(len(sym) != 5 or not sym.isascii() or not sym.isdigit() for sym in args.symbols):
         p.error("use five-digit Hong Kong symbols, e.g. 00700")
+    now = datetime.now(HK)
+    if args.date.weekday() >= 5 or args.date > now.date() or (args.date == now.date() and now.hour * 60 + now.minute < 16 * 60 + 12):
+        p.error("provide a completed Hong Kong weekday session, after 16:12 HKT for today")
     config = Path(args.config_dir).expanduser()
     if not (config / "tiger_openapi_config.properties").is_file():
         p.error("Tiger configuration missing; use a private directory outside the repository")
     try:
-        from tigeropen.common.consts import Market, QuoteRight
+        from tigeropen.common.consts import QuoteRight
         from tigeropen.quote.quote_client import QuoteClient
         from tigeropen.tiger_open_config import TigerOpenClientConfig
-        client = QuoteClient(TigerOpenClientConfig(props_path=str(config)))
-        out = run(client, Market.HK, args.symbols, args.tick_limit, args.bar_label, QuoteRight.NR)
+        client = build_client(QuoteClient, TigerOpenClientConfig(props_path=str(config)))
+        out = run(client, args.symbols, args.date, args.bar_label, QuoteRight.NR)
     except Exception as err:
         print(json.dumps({"setup_error_type": type(err).__name__}))
         return 2
     print(json.dumps(out, indent=2, ensure_ascii=False))
-    probe = out["permission_probe"]
-    calls_ok = "error_type" not in probe and all(
-        "error_type" not in x for group in out["symbols"].values() for x in group.values())
+    calls_ok = "error_type" not in out["historical_quota_probe"] and all(
+        group["nonempty_result"] for group in out["symbols"].values())
     return 0 if calls_ok else 1
+
 
 if __name__ == "__main__":
     raise SystemExit(main())
